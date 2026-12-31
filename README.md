@@ -21,7 +21,7 @@ An end-to-end, **Terraform-managed batch MLOps platform** on **Amazon SageMaker 
 
 <!-- OPTION A (Easiest): Delete this comment and drag-and-drop your .mp4 video directly into GitHub's README editor! -->
 <!-- OPTION B (YouTube/Loom): Uncomment the line below and replace VIDEO_ID with your link -->
-ttps://www.youtube.com/watch?v=zkPu4b3CO_Q
+https://www.youtube.com/watch?v=zkPu4b3CO_Q
 
 ---
 
