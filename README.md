@@ -364,3 +364,309 @@ python 99_cleanup.py
 # 3. Destroy all Terraform-managed AWS resources (KMS, S3, IAM, Alarms, SNS, EventBridge)
 ./00_setup.sh destroy
 ```
+
+---
+
+## 10. Beginner-Friendly Step-by-Step AWS Walkthrough (Verified Logs, Screenshots & Explanations)
+
+> **Downloadable Word Guide:** Prefer an offline manual with embedded architecture diagrams and full screenshots? Download [`docs/Telco-Churn-MLOps-AWS-Beginner-Implementation-Guide-v2.docx`](docs/Telco-Churn-MLOps-AWS-Beginner-Implementation-Guide-v2.docx).
+>
+> **Reproducing in Your Own AWS Account:** Every command below uses `<ACCOUNT_ID>` and `<ALERT_EMAIL>` placeholders—just export your own 4 environment variables in Step 1 and run the exact same commands in `dev`, `test`, or `prod`.
+
+---
+
+### Step 1: Open Terminal, Create Python 3.11 Environment & Set Variables
+
+```bash
+cd ~/telco-churn-mlops
+eval "$(conda shell.bash hook)"
+conda create -n telco python=3.11 -c conda-forge --override-channels -y
+conda activate telco
+pip install -r requirements.txt
+
+export CHURN_ENV=dev
+export CHURN_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+export AWS_REGION=ap-south-1
+export ALERT_EMAIL="<ALERT_EMAIL>"
+```
+
+**Why is this showing / required?**
+* **Python 3.11 instead of 3.13:** `scikit-learn==1.2.2` only provides prebuilt wheels up to Python 3.11. Running `pip install -r requirements.txt` on Python 3.13 triggers a Cython compilation error (`CompileError: sklearn/linear_model/_cd_fast.pyx`). Python 3.11 installs cleanly in seconds and matches the SageMaker `1.2-1` container.
+* **Wrong-Account Guard:** Both `./00_setup.sh` and `config.py` check `CHURN_ACCOUNT_ID` against your active AWS session before executing, stopping immediately if you are logged into the wrong AWS account.
+
+<!-- INSERT IMAGE 1 HERE: Drag-and-drop Screenshot 2026-12-31 190607.png or save it to docs/screenshots/01_jupyterlab_terminal.png -->
+![Step 1 — SageMaker Studio JupyterLab Terminal Ready for Setup](docs/screenshots/01_jupyterlab_terminal.png)
+
+> **Image 1 Description:** *Fresh SageMaker Studio JupyterLab workspace (`Terminal 1` open at `sagemaker-user@default:~$`) ready to create the Python 3.11 `telco` Conda environment, install Terraform `>= 1.10`, and run the deployment commands. (Note: AWS CloudShell works identically if you prefer not to create a Studio space.)*
+
+---
+
+### Step 2: Provision All 30 AWS Resources with Terraform (`./00_setup.sh`)
+
+```bash
+./00_setup.sh
+```
+
+**Verified Terminal Output (Sanitized):**
+```text
+Plan: 30 to add, 0 to change, 0 to destroy.
+
+Changes to Outputs:
+  + bucket   = "telco-churn-dev-<ACCOUNT_ID>-ap-south-1"
+  + job_role = (known after apply)
+
+Do you want to perform these actions?
+  Enter a value: yes
+
+aws_s3_bucket.data: Creation complete after 2s [id=telco-churn-dev-<ACCOUNT_ID>-ap-south-1]
+aws_iam_role.events: Creation complete after 1s [id=telco-churn-dev-events]
+aws_iam_role.jobs: Creation complete after 2s [id=telco-churn-dev-jobs]
+aws_kms_key.main: Creation complete after 13s [id=<KMS_KEY_ID>]
+aws_sns_topic.alerts: Creation complete after 0s [id=arn:aws:sns:ap-south-1:<ACCOUNT_ID>:telco-churn-dev-alerts]
+aws_cloudwatch_composite_alarm.quality: Creation complete after 0s [id=telco-churn-dev-quality]
+aws_s3_bucket_lifecycle_configuration.data: Creation complete after 1m1s
+
+Apply complete! Resources: 30 added, 0 changed, 0 destroyed.
+```
+
+**Why is this showing?**
+* **30 Resources Created Automatically:** Terraform builds your KMS encryption key + alias, versioned & HTTPS-only S3 data bucket + lifecycle rules (auto-expiring operational prefixes after 365 days), least-privilege IAM roles (`-jobs` and `-events`), SageMaker Model Registry group, KMS-encrypted SNS topic + email subscription, 6 CloudWatch Alarms, and 4 EventBridge Rules + Targets—using native S3 state locking (`use_lockfile = true`, no DynamoDB table needed).
+* **1-Minute Wait on `aws_s3_bucket_lifecycle_configuration`:** Normal AWS propagation time—do not interrupt it.
+* **Action Required Right After Apply:** Open your email inbox and click **Confirm subscription** on the AWS SNS email.
+
+---
+
+### Step 3: Download Dataset & Upload `training/base.csv`
+
+```bash
+python data/download_dataset.py
+python 01_prepare_data.py --upload
+```
+
+**Verified Terminal Output:**
+```text
+Saved /home/sagemaker-user/telco-churn-mlops/data_local/telco.csv
+5634 rows in base.csv, 1409 rows in each demo file. Folder: /home/sagemaker-user/telco-churn-mlops/data_local
+Uploaded s3://telco-churn-dev-<ACCOUNT_ID>-ap-south-1/training/base.csv
+```
+
+**Why is this showing?**
+* In `dev` (without `--file`), `01_prepare_data.py` validates all 7,043 IBM Telco records, uploads **80% (`5,634` rows)** as `training/base.csv`, and reserves **20% (`1,409` rows)** locally as `normal.csv` (clean traffic) and `drifted.csv` (shifted billing/contract/tenure + 30% flipped labels) plus matching `outcomes/*.csv` files.
+* In `prod`, demo data is blocked automatically—use `python 01_prepare_data.py --file /path/to/real_data.csv --upload` instead.
+
+---
+
+### Step 4: Deploy Both Pipelines, Train Champion `v1` & Understand Real-World IAM Fixes
+
+```bash
+python 02_pipeline.py --train
+```
+
+**Verified Terminal Output (Warnings + IAM Lessons Learned):**
+```text
+SageMakerV2DeprecationWarning: You are using the SageMaker Python SDK v2, which is on path of deprecation.
+WARNING:sagemaker.workflow.utilities:Popping out 'ProcessingJobName' from the pipeline definition by default...
+Saved telco-churn-dev-training
+Saved telco-churn-dev-scoring
+Started telco-churn-dev-training: arn:aws:sagemaker:ap-south-1:<ACCOUNT_ID>:pipeline/telco-churn-dev-training/execution/<EXEC_ID>
+  PrepareData                  Succeeded
+  TrainModel                   Succeeded
+  EvaluateModel                Succeeded
+  IsModelBetter                Succeeded
+  RegisterModel-RegisterModel  Succeeded
+```
+
+**Why is this showing? (Common Beginner Questions Answered)**
+1. **Harmless SDK v2 & `ProcessingJobName` Warnings:** SageMaker Python SDK v2 is in Maintenance Mode (v3 is the new major release), so SDK `2.257.10` prints deprecation notices plus informational `Popping out 'ProcessingJobName'` warnings. They do **not** break execution (set `export SAGEMAKER_SUPPRESS_V2_WARNING=1` to silence them).
+2. **Two Least-Privilege IAM Permissions Already Fixed in `infra/iam.tf`:**
+   * If `PrepareData` ever prints `Access denied to KMS Key: alias/telco-churn-dev`, ensure `"kms:DescribeKey"` is inside `UseKey` in `infra/iam.tf` and re-run `./00_setup.sh`.
+   * If `RegisterModel-RegisterModel` ever prints `not authorized to perform: sagemaker:CreateModelPackageGroup`, ensure `"sagemaker:CreateModelPackageGroup"` is inside `RegisterModels` in `infra/iam.tf` and re-run `./00_setup.sh`.
+3. **20-Second Pipeline Retry Tip:** If only the final `RegisterModel` step fails after training already succeeded, **do not re-run 15 minutes of training**. Resume the exact same execution from the failed step:
+   ```bash
+   aws sagemaker retry-pipeline-execution --pipeline-execution-arn "<EXEC_ARN>" --region ap-south-1
+   ```
+4. **Harmless Terraform Tag Diff in Studio:** If you run `./00_setup.sh` again from SageMaker Studio, Terraform may show `sagemaker:domain-arn` / `space-arn` auto-tags being cleaned off `aws_sagemaker_model_package_group.models`—this is completely harmless.
+
+---
+
+### Step 5: Verify Alerts (`03_automation.py`), Inspect & Approve Champion `v1` (`05_models.py`)
+
+```bash
+python 03_automation.py
+python 05_models.py list
+python 05_models.py approve 1
+```
+
+**Verified Terminal Output:**
+```text
+# Before clicking the SNS email confirmation link:
+PROBLEM: No confirmed alert email. Open the link in the message from AWS.
+
+# After clicking "Confirm subscription" in your inbox:
+Alerts, schedules, alarms and pipelines are in place.
+
+Ver   Status                  AUC      F1       Acc      Fairness   Reason
+--------------------------------------------------------------------------------------------
+1     PendingManualApproval   0.8543   0.6519   0.7678   ok         First model, and it meets the minimum AUC
+
+Version 1 -> Approved
+```
+
+**Why is this showing?**
+* `03_automation.py` audits all 4 EventBridge rules, 6 CloudWatch alarms, both pipelines, and your SNS email confirmation so alerts never fail silently.
+* Every model registers as `PendingManualApproval` so a human checks **AUC (`0.8543`)**, **F1 (`0.6519`)**, **Accuracy (`0.7678`)**, and **Subgroup Fairness (`ok`)** before promoting `v1` to live scoring.
+
+---
+
+### Step 6: Score Healthy Customers (`normal.csv`), Preview Churn Reasons & Grade Real Outcomes
+
+```bash
+python 04_monitor.py score data_local/normal.csv
+aws s3 cp "s3://telco-churn-dev-${CHURN_ACCOUNT_ID}-${AWS_REGION}/predictions/normal/predictions.csv" - | head -n 6
+python 04_monitor.py outcomes data_local/outcomes/normal.csv
+python scripts/plot_dashboard.py normal
+```
+
+**Verified Terminal Output:**
+```text
+Scored 1409 customers with model version 1
+Drifted columns (0%): none
+Quality: waiting for outcomes
+
+customerID,probability,prediction,reason_1,reason_2,reason_3,model_version,scored_at
+3926-CUQZX,0.6136,1,tenure=1.0,TotalCharges=45.1,,1,2026-12-31T14:39:52Z
+9651-GTSAQ,0.2928,1,MonthlyCharges=106.1,StreamingTV=Yes,StreamingMovies=Yes,1,2026-12-31T14:39:52Z
+1113-IUJYX,0.3775,1,MonthlyCharges=105.95,tenure=14.0,StreamingTV=Yes,1,2026-12-31T14:39:52Z
+3745-HRPHI,0.028,0,,,,1,2026-12-31T14:39:52Z
+8375-KVTHK,0.1692,0,MonthlyCharges=100.3,gender=Male,StreamingTV=Yes,1,2026-12-31T14:39:52Z
+
+# After submitting outcomes/normal.csv:
+Quality: {"rows": 1409, "f1": 0.6058, "recall": 0.7619, "precision": 0.5028, "accuracy": 0.7488, "roc_auc": 0.8364, "model_version": 1}
+Saved model_and_drift_dashboard.png
+```
+
+**Why is this showing?**
+* **Why does scoring take ~8–15 minutes?** Your Python code runs for only ~20 seconds; the rest is AWS booting ephemeral `ml.t3.medium` Processing containers with KMS volumes and tearing them down afterward so idle cost stays **`$0.00/hour`**. In production, EventBridge runs this unattended at `02:00 UTC`.
+* **Why is `probability=0.2928` predicted as `1` (Churn)?** Because `train.py` tuned a lower probability cutoff on validation data to maximize F1/Recall (`76.19%` of real churners caught).
+* **Why does `head -n 6` print `BrokenPipeError`?** Harmless shell behavior: `head` stops reading after 6 lines while `aws s3 cp` is still streaming the remaining 1,403 lines.
+
+---
+
+### Step 7: Test Data Drift, CloudWatch Composite Alarms & Auto-Retraining (`drifted.csv`)
+
+```bash
+python 04_monitor.py score data_local/drifted.csv
+python 04_monitor.py outcomes data_local/outcomes/drifted.csv
+python scripts/plot_dashboard.py drifted
+
+aws cloudwatch describe-alarms --region ap-south-1 --alarm-name-prefix telco-churn-dev \
+  --query "MetricAlarms[].[AlarmName,StateValue]" --output table
+aws cloudwatch describe-alarms --region ap-south-1 --alarm-name-prefix telco-churn-dev \
+  --alarm-types CompositeAlarm --query "CompositeAlarms[].[AlarmName,StateValue]" --output table
+aws sagemaker list-pipeline-executions --region ap-south-1 \
+  --pipeline-name telco-churn-dev-training --max-results 5 \
+  --query "PipelineExecutionSummaries[].[PipelineExecutionStatus,StartTime,PipelineExecutionArn]" --output table
+```
+
+**Verified Terminal Output:**
+```text
+Scored 1409 customers with model version 1
+Drifted columns (26%): Contract, MonthlyCharges, PaymentMethod, TotalCharges, tenure
+Quality: {"rows": 1409, "f1": 0.5844, "recall": 0.8208, "precision": 0.4538, "accuracy": 0.5145, "roc_auc": 0.5957, "model_version": 1}
+
++----------------------------------+--------+
+|  telco-churn-dev-data-drift      |  OK    |
+|  telco-churn-dev-low-accuracy    |  ALARM |
+|  telco-churn-dev-low-auc         |  ALARM |
+|  telco-churn-dev-low-f1          |  OK    |
+|  telco-churn-dev-trigger-failed  |  OK    |
++----------------------------------+--------+
++--------------------------+---------+
+|  telco-churn-dev-quality |  ALARM  |
++--------------------------+---------+
+|  Executing | 2026-12-31T15:05:31Z | .../telco-churn-dev-training/execution/gzwg92btb57a |
+```
+
+<!-- INSERT IMAGE 2 HERE: Drag-and-drop Screenshot 2026-12-31 205021.png or save to docs/screenshots/02_auto_retrain_executing.png -->
+![Step 7a — EventBridge Auto-Triggered Training Execution Running](docs/screenshots/02_auto_retrain_executing.png)
+
+> **Image 2 Description:** *SageMaker Studio `telco-churn-dev-training` Executions tab showing `execution-1798729531309` (`gzwg92btb57a`) automatically launched by EventBridge (`Executing`, 14m 45s) immediately after the composite `telco-churn-dev-quality` CloudWatch alarm entered `ALARM`.*
+
+<!-- INSERT IMAGE 3 HERE: Drag-and-drop Screenshot 2026-12-31 205623.png or save to docs/screenshots/03_cloudwatch_alarms_breach.png -->
+![Step 7b — CloudWatch Overview Showing Red Quality Alarm Threshold Breaches](docs/screenshots/03_cloudwatch_alarms_breach.png)
+
+> **Image 3 Description:** *CloudWatch Overview (3h UTC window) capturing both quality alarms breaching at 15:00 UTC: `telco-churn-dev-low-accuracy` dropping from `0.75` to `0.51` (below the `0.70` red threshold) and `telco-churn-dev-low-auc` dropping from `0.84` to `0.60` (below the `0.75` red threshold), which tripped the composite quality alarm.*
+
+<!-- INSERT IMAGE 4 HERE: Drag-and-drop Screenshot 2026-12-31 210614.png or save to docs/screenshots/04_cloudwatch_auto_recovery.png -->
+![Step 7c — CloudWatch Alarms Auto-Recovering to OK 7 After the 5-Minute Window](docs/screenshots/04_cloudwatch_auto_recovery.png)
+
+> **Image 4 Description:** *CloudWatch Overview (1h UTC window) minutes later showing `In alarm 0` / `OK 7` with green checkmarks on both alarm cards. **Why did alarms return to `0` (`OK`)?** Batch alarms use a `300s` (5-minute) period with `treat_missing_data = "notBreaching"`. Auto-resetting back to `OK` after firing SNS/EventBridge is intentional—it means the next bad batch will trigger EventBridge cleanly without needing a manual alarm reset.*
+
+---
+
+### Step 8: Inspect the Auto-Retrain Quality Gate (Why No `v2` Was Registered!)
+
+```bash
+EXEC_ARN="arn:aws:sagemaker:ap-south-1:${CHURN_ACCOUNT_ID}:pipeline/telco-churn-dev-training/execution/<AUTO_EXEC_ID>"
+
+aws sagemaker list-pipeline-execution-steps --pipeline-execution-arn "$EXEC_ARN" --region ap-south-1 \
+  --query "PipelineExecutionSteps[].[StepName,StepStatus,FailureReason]" --output table
+
+aws s3 cp "s3://telco-churn-dev-${CHURN_ACCOUNT_ID}-${AWS_REGION}/runs/<AUTO_EXEC_ID>/evaluation/evaluation.json" - | \
+  python -c "import json,sys; r=json.load(sys.stdin); print(json.dumps({k: r[k] for k in ('decision','test_set','new_model','current_model','gain_confidence','fairness_review_needed')}, indent=2))"
+
+python 05_models.py list
+```
+
+**Verified Terminal Output:**
+```json
+{
+  "decision": {
+    "promote": 0,
+    "reason": "AUC 0.608 is below the minimum 0.8"
+  },
+  "test_set": "recent customers",
+  "new_model": { "rows": 328, "f1": 0.6345, "recall": 0.92, "precision": 0.4842, "accuracy": 0.5152, "roc_auc": 0.608 },
+  "current_model": { "rows": 328, "f1": 0.6096, "recall": 0.8067, "precision": 0.4899, "accuracy": 0.5274, "roc_auc": 0.5866 },
+  "gain_confidence": 0.921,
+  "fairness_review_needed": false
+}
+```
+
+```text
+Ver   Status                  AUC      F1       Acc      Fairness   Reason
+--------------------------------------------------------------------------------------------
+1     Approved                0.8543   0.6519   0.7678   ok         First model, and it meets the minimum AUC
+```
+
+**Why is this showing? (Why Retraining Succeeded, Yet There Is No `v2` in Model Registry)**
+* **This is a production safety success, not a bug:** `outcomes/drifted.csv` injected 30% randomly corrupted labels into `training/`. When EventBridge automatically retrained the model, `EvaluateModel` tested both the new Challenger and live Champion `v1` on the `328` recent test customers (`>= min_recent_rows=300`).
+* Even though the Challenger beat `v1` slightly on noisy F1 (`0.6345` vs. `0.6096`, `92.1%` confidence), `evaluate.py` enforces a hard minimum floor of **`min_auc = 0.80`** first.
+* Because `0.608 < 0.80`, `IsModelBetter` evaluated to **`False`** (`promote: 0`), skipped `RegisterModel`, and kept your clean **Champion `v1` (`0.8543` AUC)** protected from corrupted data.
+
+<!-- INSERT IMAGE 5 HERE: Drag-and-drop Screenshot 2026-12-31 205508.png or save to docs/screenshots/05_quality_gate_false_graph.png -->
+![Step 8a — SageMaker Pipeline Graph Showing IsModelBetter Evaluated to False](docs/screenshots/05_quality_gate_false_graph.png)
+
+> **Image 5 Description:** *SageMaker Pipeline Execution Graph for `execution-1798729531309` (`Succeeded`) with the `IsModelBetter` Condition step selected. The Details panel displays **`False`**, showing that `RegisterModel-RegisterModel` was intentionally bypassed to protect production.*
+
+<!-- INSERT IMAGE 6 HERE: Drag-and-drop Screenshot 2026-12-31 205528.png or save to docs/screenshots/06_pipeline_executions_history.png -->
+![Step 8b — Complete Training Pipeline Execution History](docs/screenshots/06_pipeline_executions_history.png)
+
+> **Image 6 Description:** *Complete execution log for `telco-churn-dev-training`: Run 1 (`Failed` in `2m 34s` before the KMS IAM fix), Run 2 (`Succeeded` in `19m 34s` — registered & approved Champion `v1`), and Run 3 (`Succeeded` in `15m 11s` — EventBridge auto-retrain verified the Quality Gate).*
+<img width="3028" height="1948" alt="arch_diagram_v2" src="https://github.com/user-attachments/assets/25c40bf9-0907-4087-90e4-89065f172709" />
+<img width="2500" height="940" alt="results_summary_v2" src="https://github.com/user-attachments/assets/ae9ed747-9e1c-4ee1-8314-7fb2d08eab42" />
+<img width="2828" height="1668" alt="arch_diagram_v2 (1)" src="https://github.com/user-attachments/assets/0e75a890-2817-4251-8c6c-ea15f35fc118" />
+<img width="2479" height="899" alt="results_summary_v2 (1)" src="https://github.com/user-attachments/assets/a5e6224c-6549-473f-a49e-76964d3a9e2c" />
+
+<img width="1896" height="880" alt="Screenshot 2026-12-31 205528" src="https://github.com/user-attachments/assets/9389366a-1fb0-4fc1-85a6-86d0a2082bac" />
+<img width="1902" height="893" alt="Screenshot 2026-12-31 205623" src="https://github.com/user-attachments/assets/a8622c55-227c-4ac0-aa90-559e258cbdfb" />
+<img width="1906" height="957" alt="Screenshot 2026-12-31 210614" src="https://github.com/user-attachments/assets/8fc92663-27f8-4bfb-ab88-5bdf0369f37c" />
+<img width="547" height="860" alt="Screenshot 2026-12-31 212424" src="https://github.com/user-attachments/assets/fefdc586-a00c-4d7a-9a8c-bb9b57a1aa6f" />
+<img width="1902" height="893" alt="Screenshot 2026-12-31 205623 - Copy" src="https://github.com/user-attachments/assets/b8816d6a-8eb1-49d5-aed4-1552779a93d1" />
+<img width="1906" height="957" alt="Screenshot 2026-12-31 210614 - Copy" src="https://github.com/user-attachments/assets/a884d9c3-6a47-4453-a696-0cadf7fc4e52" />
+<img width="1896" height="880" alt="Screenshot 2026-12-31 205528 - Copy" src="https://github.com/user-attachments/assets/9d8ddd5b-dfac-4635-9a37-6a7af121692d" />
+<img width="898" height="435" alt="Screenshot 2026-12-31 190159" src="https://github.com/user-attachments/assets/544e37d6-b838-47fb-a7aa-8ebf315a3289" />
+<img width="1895" height="947" alt="Screenshot 2026-12-31 190607" src="https://github.com/user-attachments/assets/0dc20524-58e0-4d7a-a1e7-f07ad5f6f89d" />
+<img width="1855" height="870" alt="Screenshot 2026-12-31 205021" src="https://github.com/user-attachments/assets/de99a31a-5bd1-47e6-b706-fece0fb4942a" />
+<img width="1917" height="912" alt="Screenshot 2026-12-31 205508" src="https://github.com/user-attachments/assets/d779da9b-9cc5-41ff-8e84-ef28fdbd7cd6" />
+
