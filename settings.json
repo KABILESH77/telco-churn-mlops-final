@@ -1,0 +1,25 @@
+{
+  "project": "telco-churn",
+  "instance_type": "ml.t3.medium",
+  "framework_version": "1.2-1",
+  "max_job_seconds": 3600,
+  "drift": {
+    "psi_threshold": 0.2,
+    "share_alarm": 0.2,
+    "min_rows": 200
+  },
+  "quality": {
+    "min_auc": 0.75,
+    "min_f1": 0.5,
+    "min_accuracy": 0.7
+  },
+  "gate": {
+    "min_auc": 0.8,
+    "min_f1_gain": 0.005,
+    "min_confidence": 0.9,
+    "min_recent_rows": 300,
+    "max_group_recall_gap": 0.15
+  },
+  "cutoff_beta": 1.0,
+  "scoring_schedule": "cron(0 2 * * ? *)"
+}

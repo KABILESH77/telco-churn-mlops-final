@@ -1,0 +1,7 @@
+# Exact versions, so every install behaves the same. scikit-learn matches the SageMaker container.
+sagemaker==2.257.10
+boto3==1.45.11
+numpy==1.26.4
+pandas==2.3.3
+scikit-learn==1.2.2
+matplotlib==3.10.0
